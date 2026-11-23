@@ -151,6 +151,22 @@
 //! (Rego policies). A route selects one with a `cedar:`, `cel:`, or `opa:`
 //! step. Narrower builds select backends through Cargo features.
 //!
+//!
+//! The Praxis `PolicyFilter` accepts an optional top-level `mcp_authorization`
+//! host extension alongside the APL policy. It maps verified identity roles
+//! to catalog `(server, backend tool)` grants, then publishes a typed
+//! `McpAllowedCapabilities` request extension for an MCP broker. The host
+//! extracts this block before passing the remaining YAML to PPE; it is not an
+//! APL expression or a PDP result.
+//!
+//! ```yaml
+//! mcp_authorization:
+//!   role_grants:
+//!     mcp-tool-fastmcp-echo:
+//!       - server: fastmcp
+//!         tool: echo
+//! ```
+//!
 //! # Identity
 //!
 //! Authentication uses `identity/jwt` for verified JWTs, including OIDC tokens
@@ -300,6 +316,7 @@ mod filter;
 mod host_plugins;
 mod json_rpc;
 mod llm;
+mod mcp_authorization;
 mod request_facts;
 mod request_headers;
 mod request_state;

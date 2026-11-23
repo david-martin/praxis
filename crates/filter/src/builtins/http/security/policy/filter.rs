@@ -57,6 +57,7 @@ use super::{
         reserialize_json_rpc_response_body,
     },
     llm::{ParsedLlmRequest, ParsedLlmResponse, request_message, response_message},
+    mcp_authorization::{McpAuthorizationConfig, extract_mcp_authorization},
     request_facts::{RequestFacts, RequestView},
     request_headers,
     request_state::{InferenceResponseKind, MetadataResponseDispatch, RequestState, state, state_mut},
@@ -64,7 +65,7 @@ use super::{
     transport::PolicyHttpTransport,
 };
 use crate::{
-    AuthenticatedIdentity, FilterAction, FilterError, FilterMetadata, Rejection,
+    AuthenticatedIdentity, FilterAction, FilterError, FilterMetadata, McpAllowedCapabilities, Rejection,
     body::{BodyAccess, BodyMode},
     factory::parse_filter_config,
     filter::{HttpFilter, HttpFilterContext},
@@ -406,6 +407,8 @@ pub struct PolicyFilter {
     /// `request_body_access` / `request_body_mode` / their response
     /// counterparts can branch on `body_access` per request.
     cfg: PolicyFilterConfig,
+    /// Static MCP role grants extracted from the host extension in the policy document.
+    mcp_authorization: Option<McpAuthorizationConfig>,
     /// Policy engine plugin manager — owns the loaded plugin instances and
     /// dispatches hook chains. Wrapped in `Arc` so offloaded hook
     /// dispatches can hold their own handle without borrowing `&self`.
@@ -568,6 +571,9 @@ impl PolicyFilter {
             format!("policy: failed to read config_path {}: {e}", cfg.config_path).into()
         })?;
 
+        let (sanitized_yaml, mcp_authorization) = extract_mcp_authorization(&yaml, &cfg.config_path)?;
+        let policy_yaml = sanitized_yaml.as_deref().unwrap_or(&yaml);
+
         let session_store: Arc<dyn ppe::SessionStore> = Arc::new(ppe::MemorySessionStore::new());
         let mgr = Arc::new(PolicyEngine::default());
         Self::install_plugins(&mgr, Arc::clone(&session_store));
@@ -626,12 +632,12 @@ impl PolicyFilter {
         // The DPoP check runs before the engine builds any plugin, since the
         // JWT factory reads keys and installs its crypto provider. A parse
         // error is reported after the engine's own, more specific one.
-        let parsed = ppe::praxis_policy_core::config::parse_config(&yaml);
+        let parsed = ppe::praxis_policy_core::config::parse_config(policy_yaml);
         if let Ok(document) = &parsed {
             require_dpop_external_base_url(document)?;
             refuse_query_credentials_with_delegation(document)?;
         }
-        mgr.load_config_yaml(&yaml)
+        mgr.load_config_yaml(policy_yaml)
             .map_err(|e: Box<PluginError>| engine_error("load_config_yaml", &cfg.config_path, &e))?;
 
         // `initialize()` is async. The praxis filter-factory signature
@@ -718,9 +724,9 @@ impl PolicyFilter {
             .into()
         })?;
         let dispatch_timeout = response_dispatch_timeout(policy_config.engine_settings.plugin_timeout);
-        ensure_supported_entity_results(&yaml, &policy_config)?;
+        ensure_supported_entity_results(policy_yaml, &policy_config)?;
         let response_context_mgr = if llm_post {
-            metadata_only_policy(&yaml)?
+            metadata_only_policy(policy_yaml)?
                 .map(|filtered| {
                     Self::load_policy_engine(
                         &filtered,
@@ -755,7 +761,7 @@ impl PolicyFilter {
         Self::warn_on_entity_response_gaps(&cfg, mcp_post_tool, mcp_post_prompt_resource);
 
         // Reject an `http:` route that no classified request can reach.
-        if let Some(message) = Self::http_route_beside_entity_routes(&yaml, mcp_routes) {
+        if let Some(message) = Self::http_route_beside_entity_routes(policy_yaml, mcp_routes) {
             return Err(message.into());
         }
 
@@ -786,6 +792,7 @@ impl PolicyFilter {
 
         Ok(Self {
             cfg,
+            mcp_authorization,
             mgr,
             response_context_mgr,
             entity_routes,
@@ -1477,8 +1484,18 @@ impl PolicyFilter {
     /// may authenticate a client or workload without resolving a user subject. In that case no `AuthenticatedIdentity`
     /// is published; a consumer that requires a user principal must fail closed when the
     /// extension is absent.
-    fn publish_authenticated_identity(ctx: &mut HttpFilterContext<'_>, identity: &IdentityPayload) {
+    fn publish_authenticated_identity(&self, ctx: &mut HttpFilterContext<'_>, identity: &IdentityPayload) {
         Self::publish_identity_projection(ctx, Self::authenticated_identity(identity));
+        if let Some(authorization) = &self.mcp_authorization {
+            let roles = identity
+                .subject
+                .as_ref()
+                .into_iter()
+                .flat_map(|subject| subject.roles.iter().cloned());
+            ctx.extensions.insert(authorization.capabilities_for_roles(roles));
+        } else {
+            ctx.extensions.remove::<McpAllowedCapabilities>();
+        }
     }
 
     /// Register the compiled builtin factories and the policy visitor on `mgr`.
@@ -1679,7 +1696,7 @@ impl PolicyFilter {
         if let Some(rejection) = self.post_identity_limit_http(ctx, &view, &identity).await? {
             return Ok(FilterAction::Reject(rejection));
         }
-        Self::publish_authenticated_identity(ctx, &identity);
+        self.publish_authenticated_identity(ctx, &identity);
         Self::store_identity(ctx, identity);
         Self::mark_admission_complete(ctx);
         Ok(FilterAction::BodyDone)
@@ -1722,7 +1739,7 @@ impl PolicyFilter {
             if let Some(rejection) = self.post_identity_limit_http(ctx, view, &identity).await? {
                 return Ok(FilterAction::Reject(rejection));
             }
-            Self::publish_authenticated_identity(ctx, &identity);
+            self.publish_authenticated_identity(ctx, &identity);
             Self::store_identity(ctx, identity);
         }
         tracing::trace!(target: "policy.filter", "identity allow (gate)");
@@ -1772,7 +1789,7 @@ impl PolicyFilter {
             Ok(id) => id,
             Err(rej) => return Ok(FilterAction::Reject(rej)),
         };
-        Self::publish_authenticated_identity(ctx, &identity);
+        self.publish_authenticated_identity(ctx, &identity);
 
         // Read what the handler needs before the document moves into the extensions.
         let payload = MessagePayload {
@@ -2266,7 +2283,7 @@ impl PolicyFilter {
         view: &RequestView,
         identity: IdentityPayload,
     ) -> Result<FilterAction, FilterError> {
-        Self::publish_authenticated_identity(ctx, &identity);
+        self.publish_authenticated_identity(ctx, &identity);
         let extensions = Self::extensions_from_identity(view, &identity, ENTITY_HTTP, ENTITY_NAME_GLOBAL, &self.cfg);
         if let Some(denied) = self.post_identity_limit(ctx, &extensions).await? {
             return Ok(FilterAction::Reject(denied.http()));
@@ -3042,7 +3059,7 @@ impl HttpFilter for PolicyFilter {
             Ok(id) => id,
             Err(rej) => return Ok(FilterAction::Reject(rej)),
         };
-        Self::publish_authenticated_identity(ctx, &identity);
+        self.publish_authenticated_identity(ctx, &identity);
         // The engine grants entity route handlers `read_headers` and
         // `read_query`, so one policy can combine `args.*` with `http.*`.
         let extensions = Self::extensions_from_identity(&view, &identity, entity_type, &entity_name, &self.cfg);

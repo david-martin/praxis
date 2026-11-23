@@ -142,6 +142,48 @@ impl AuthenticatedIdentity {
         &self.custom_claims
     }
 }
+// -----------------------------------------------------------------------------
+// McpAllowedCapabilities
+// -----------------------------------------------------------------------------
+
+/// Static MCP tool capabilities granted by a trusted policy filter.
+///
+/// The capability identity is the catalog server ID and backend tool name,
+/// not the client-visible prefixed name. A `*` coordinate matches any server
+/// or tool. This value is request-scoped and must not come from client headers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct McpAllowedCapabilities {
+    grants: Vec<McpCapabilityGrant>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct McpCapabilityGrant {
+    server: String,
+    tool: String,
+}
+
+impl McpAllowedCapabilities {
+    /// Construct capabilities from trusted `(server ID, backend tool)` grants.
+    ///
+    /// `*` is supported as a whole-coordinate wildcard. This constructor is
+    /// for trusted in-process filters, not wire deserialization.
+    pub fn from_grants(grants: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self {
+            grants: grants
+                .into_iter()
+                .map(|(server, tool)| McpCapabilityGrant { server, tool })
+                .collect(),
+        }
+    }
+
+    /// Whether this catalog server/tool pair is allowed.
+    pub fn allows(&self, server: &str, tool: &str) -> bool {
+        self.grants
+            .iter()
+            .any(|grant| (grant.server == "*" || grant.server == server) && (grant.tool == "*" || grant.tool == tool))
+    }
+}
+
 
 // -----------------------------------------------------------------------------
 // SelectedClusterApplication
@@ -401,6 +443,26 @@ mod tests {
             )
             .is_none(),
         );
+    }
+
+    #[test]
+    fn mcp_capabilities_match_server_tool_and_wildcard_grants() {
+        let capabilities = McpAllowedCapabilities::from_grants([
+            ("fastmcp".to_owned(), "echo".to_owned()),
+            ("everything".to_owned(), "*".to_owned()),
+            ("*".to_owned(), "get-sum".to_owned()),
+        ]);
+
+        assert!(capabilities.allows("fastmcp", "echo"));
+        assert!(!capabilities.allows("fastmcp", "add"));
+        assert!(capabilities.allows("everything", "get-sum"));
+        assert!(capabilities.allows("other", "get-sum"));
+        assert!(!capabilities.allows("other", "echo"));
+    }
+
+    #[test]
+    fn empty_mcp_capabilities_deny_every_tool() {
+        assert!(!McpAllowedCapabilities::default().allows("fastmcp", "echo"));
     }
 
     #[test]
